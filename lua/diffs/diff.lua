@@ -103,6 +103,124 @@ local function split_bytes(s)
   return bytes
 end
 
+--- Append the grapheme clusters of a NUL-free string that starts and ends on a
+--- cluster boundary, split the way Neovim draws them.
+--- vim.fn.split(s, '\\zs') is not used: its regex keeps a combining mark on a
+--- preceding control character, which byteidx() and the screen split off.
+---@param units string[]
+---@param s string
+local function append_clusters(units, s)
+  if s == '' then
+    return
+  end
+  if #s == 1 then
+    units[#units + 1] = s
+    return
+  end
+  -- vim.str_utf_pos() counts a sequence cut short at the end of its input as one
+  -- codepoint, where Neovim's cursor and byteidx() step over each of its bytes.
+  -- The appended ASCII byte, which cannot continue a sequence, makes it agree.
+  local starts = vim.str_utf_pos(s .. ' ')
+  starts[#starts] = nil
+  if vim.fn.strcharlen(s) == #starts then
+    for i, start in ipairs(starts) do
+      units[#units + 1] = s:sub(start, (starts[i + 1] or #s + 1) - 1)
+    end
+    return
+  end
+  -- Cutting before each ASCII byte (|mbyte-combining|: an ASCII char always
+  -- starts a new cluster) keeps one combining mark from sending a whole
+  -- mostly-ASCII line through the per-cluster byteidx() calls below.
+  local from = 1
+  for i = 2, #s do
+    if s:byte(i) < 0x80 then
+      append_clusters(units, s:sub(from, i - 1))
+      from = i
+    end
+  end
+  if from > 1 then
+    append_clusters(units, s:sub(from))
+    return
+  end
+  -- byteidx() is fed a window, not the rest of the line, so the bytes copied
+  -- for one cluster grow with that cluster alone, not with the line. A cluster
+  -- ending within the last six bytes of the window (the longest sequence
+  -- utf_ptr2len() accepts) may have been cut short, so the window is doubled
+  -- and the call repeated. Each cluster starts again from the small window, so
+  -- one long cluster does not make every later call copy as much.
+  local pos = 1
+  while pos <= #s do
+    local window = 64
+    local len = vim.fn.byteidx(s:sub(pos, pos + window - 1), 1)
+    while pos + window - 1 < #s and len > window - 6 do
+      window = window * 2
+      len = vim.fn.byteidx(s:sub(pos, pos + window - 1), 1)
+    end
+    units[#units + 1] = s:sub(pos, pos + len - 1)
+    pos = pos + len
+  end
+end
+
+--- Whether every byte of the string is ASCII.
+--- string.find() with a byte class is not used: LuaJIT does not compile it, and
+--- it made this check cost as much as splitting the line.
+---@param s string
+---@return boolean
+local function is_ascii(s)
+  for i = 1, #s do
+    if s:byte(i) >= 0x80 then
+      return false
+    end
+  end
+  return true
+end
+
+--- Split a line into the units the intra-line diff compares: grapheme clusters,
+--- with NUL and each invalid byte as a 1-byte unit. A pure-ASCII line splits
+--- into its bytes without consulting Neovim.
+---@param s string
+---@return string[]
+local function split_units(s)
+  if is_ascii(s) then
+    return split_bytes(s)
+  end
+  ---@type string[]
+  local units = {}
+  local from = 1
+  -- vim.fn functions raise E976 on a string holding NUL, and vim.str_utf_pos()
+  -- stops at the first one, so the line is cut at each NUL beforehand.
+  while true do
+    local nul = s:find('\0', from, true)
+    append_clusters(units, s:sub(from, (nul or #s + 1) - 1))
+    if not nul then
+      return units
+    end
+    units[#units + 1] = '\0'
+    from = nul + 1
+  end
+end
+
+--- Byte column of each unit's first byte, followed by `#line + 1`.
+---@param units string[]
+---@return integer[]
+local function unit_columns(units)
+  local cols = { 1 }
+  for i, unit in ipairs(units) do
+    cols[i + 1] = cols[i] + #unit
+  end
+  return cols
+end
+
+--- Byte column of a 1-based unit index from the differ. An index past the last
+--- unit keeps counting one byte per unit, which reproduces the column the
+--- per-byte differ gave an empty side.
+---@param cols integer[]
+---@param idx integer
+---@return integer
+local function unit_col(cols, idx)
+  return cols[idx] or cols[#cols] + idx - #cols
+end
+
 --- Drop intra-line spans whose covered text is purely whitespace, so that
 --- whitespace-only character differences are not highlighted while 'diffopt'
 --- ignores whitespace. The byte-level differ cannot express this itself, so it
@@ -166,6 +284,20 @@ local function extend_span_to_words(span, line)
     end
   end
   return { line = span.line, col_start = col_start, col_end = col_end }
+end
+
+--- Move a span end that word extension left inside a character out to the end
+--- of that character. The start is not moved: it is either a character start
+--- from the differ or an ASCII word byte, and an ASCII char always starts a
+--- cluster (|mbyte-combining|). An end past `#line + 1` (the empty-side span)
+--- is left alone.
+---@param span diffs.CharSpan
+---@param starts table<integer, boolean> byte columns at which a cluster starts
+---@param line string
+local function end_on_cluster(span, starts, line)
+  while span.col_end <= #line and not starts[span.col_end] do
+    span.col_end = span.col_end + 1
+  end
 end
 
 --- Whether the half-open byte range holds no word bytes. A gap containing one
@@ -247,10 +379,25 @@ local function apply_inline_mode(spans, texts, mode)
       end
       out[#out + 1] = { line = line_idx, col_start = col_start, col_end = col_end }
     else
+      -- The units char_diff_pair split this line into are not handed down to
+      -- here: that would thread them through every caller for the rare word
+      -- that ends in a combining mark, so the line is split again instead.
+      ---@type table<integer, boolean>?
+      local starts
+      if not is_ascii(line) then
+        starts = {}
+        for _, col in ipairs(unit_columns(split_units(line))) do
+          starts[col] = true
+        end
+      end
       ---@type diffs.CharSpan[]
       local extended = {}
       for _, span in ipairs(by_line[line_idx]) do
-        extended[#extended + 1] = extend_span_to_words(span, line)
+        local ext = extend_span_to_words(span, line)
+        if starts then
+          end_on_cluster(ext, starts, line)
+        end
+        extended[#extended + 1] = ext
       end
       vim.list_extend(out, merge_word_spans(extended, line))
     end
@@ -270,11 +417,13 @@ local function char_diff_pair(old_line, new_line, del_idx, add_idx, diff_opts)
   ---@type diffs.CharSpan[]
   local add_spans = {}
 
-  local old_bytes = split_bytes(old_line)
-  local new_bytes = split_bytes(new_line)
+  local old_units = split_units(old_line)
+  local new_units = split_units(new_line)
+  local old_cols = unit_columns(old_units)
+  local new_cols = unit_columns(new_units)
 
-  local old_text = table.concat(old_bytes, '\n') .. '\n'
-  local new_text = table.concat(new_bytes, '\n') .. '\n'
+  local old_text = table.concat(old_units, '\n') .. '\n'
+  local new_text = table.concat(new_units, '\n') .. '\n'
 
   local char_opts = diff_opts
   if diff_opts and diff_opts.linematch then
@@ -287,16 +436,16 @@ local function char_diff_pair(old_line, new_line, del_idx, add_idx, diff_opts)
     if ch.old_count > 0 then
       table.insert(del_spans, {
         line = del_idx,
-        col_start = ch.old_start,
-        col_end = ch.old_start + ch.old_count,
+        col_start = unit_col(old_cols, ch.old_start),
+        col_end = unit_col(old_cols, ch.old_start + ch.old_count),
       })
     end
 
     if ch.new_count > 0 then
       table.insert(add_spans, {
         line = add_idx,
-        col_start = ch.new_start,
-        col_end = ch.new_start + ch.new_count,
+        col_start = unit_col(new_cols, ch.new_start),
+        col_end = unit_col(new_cols, ch.new_start + ch.new_count),
       })
     end
   end

@@ -677,8 +677,8 @@ Inline granularity: ~                                      *diffs.nvim-inline*
 
         inline:none     No intra-line emphasis. Changed lines keep only their
                         line-level background.
-        inline:simple   One span per line, from the first differing byte to
-                        the last.
+        inline:simple   One span per line, from the first differing character
+                        to the last.
         inline:char     A span per differing run of characters.
         inline:word     Spans grown to whole words, with gaps of five bytes or
                         less of non-word characters merged into one block.
